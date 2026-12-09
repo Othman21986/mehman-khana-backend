@@ -1,0 +1,151 @@
+// Mehman Khana by Othman — shared order backend
+// One database for: customer website, customer app, admin panel, POS, rider app.
+// Prices in PKR. Stock: null = untracked (default for all items at launch).
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum OrderStatus {
+  Placed
+  Accepted
+  Preparing
+  Ready
+  PickedUp
+  OnTheWay
+  Delivered
+  Cancelled
+}
+
+enum PaymentMethod {
+  cash
+  jazzcash
+  easypaisa
+  card
+}
+
+enum PaymentStatus {
+  pending
+  paid
+}
+
+enum OrderType {
+  delivery
+  pickup
+}
+
+model MenuItem {
+  id           String   @id @default(cuid())
+  name         String   @unique
+  category     String
+  // [{ "size": "S" | "M" | "L" | "XL" | "Regular", "price": 590 }]
+  sizes        Json
+  // { "S": 100, "M": 200, "L": 300, "XL": 400 } for pizzas, null otherwise
+  extraTopping Json?
+  stock        Int?
+  isAvailable  Boolean  @default(true)
+  imageUrl     String?
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+  orderItems   OrderItem[]
+
+  @@map("menu_items")
+}
+
+model Order {
+  id              String        @id @default(cuid())
+  code            String        @unique // MK-XXXXXX
+  branch          String        @default("Gulbahar")
+  type            OrderType     @default(delivery)
+  customerName    String
+  customerPhone   String
+  customerAddress String?
+  itemsTotal      Int // sum of lines, before delivery fee
+  deliveryFee     Int           @default(0)
+  grandTotal      Int
+  paymentMethod   PaymentMethod @default(cash)
+  paymentStatus   PaymentStatus @default(pending)
+  status          OrderStatus   @default(Placed)
+  riderId         String?
+  rider           Rider?        @relation(fields: [riderId], references: [id])
+  notes           String?
+  cancelReason    String?
+  cancelledAt     DateTime?
+  items           OrderItem[]
+  history         OrderStatusHistory[]
+  payment         Payment?
+  createdAt       DateTime      @default(now())
+  updatedAt       DateTime      @updatedAt
+
+  @@map("orders")
+  @@index([status])
+  @@index([riderId])
+  @@index([customerPhone])
+  @@index([code])
+}
+
+model OrderItem {
+  id           String    @id @default(cuid())
+  orderId      String
+  order        Order     @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  menuItemId   String?
+  menuItem     MenuItem? @relation(fields: [menuItemId], references: [id], onDelete: SetNull)
+  name         String // snapshot of menu item name at order time
+  size         String    @default("Regular")
+  unitPrice    Int // price from DB at order time (never trust client prices)
+  quantity     Int
+  extraTopping Boolean   @default(false)
+  lineTotal    Int
+
+  @@map("order_items")
+}
+
+model OrderStatusHistory {
+  id        String      @id @default(cuid())
+  orderId   String
+  order     Order       @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  status    OrderStatus
+  changedBy String      @default("system")
+  note      String?
+  createdAt DateTime    @default(now())
+
+  @@map("order_status_history")
+  @@index([orderId])
+}
+
+model Rider {
+  id             String   @id @default(cuid())
+  name           String
+  phone          String   @unique
+  isOnline       Boolean  @default(false)
+  currentOrderId String?  @unique // order the rider is currently delivering
+  totalTrips     Int      @default(0)
+  totalEarnings  Int      @default(0)
+  orders         Order[]
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  @@map("riders")
+}
+
+model Payment {
+  id           String        @id @default(cuid())
+  orderId      String        @unique
+  order        Order         @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  method       PaymentMethod
+  status       PaymentStatus @default(pending)
+  amount       Int
+  reference    String? // gateway reference (JazzCash/Easypaisa/card), when live
+  mode         String        @default("test") // test | live
+  markedPaidBy String?
+  markedPaidAt DateTime?
+  createdAt    DateTime      @default(now())
+  updatedAt    DateTime      @updatedAt
+
+  @@map("payments")
+}
