@@ -4,6 +4,7 @@ import { prisma } from "@/lib/prisma";
 import { getRole } from "@/lib/auth";
 import { ok, err } from "@/lib/http";
 import { computeTotals, meetsMinimumOrder, MIN_ORDER, DELIVERY_FEE } from "@/lib/pricing";
+import { getDeal } from "@/lib/deals";
 import { generateOrderCode } from "@/lib/order-code";
 
 const ORDER_INCLUDE = {
@@ -41,15 +42,18 @@ export async function GET(req: NextRequest) {
 }
 
 interface CreateItemInput {
-  menuItemId: string;
+  menuItemId?: string;
+  dealId?: string;
   size?: string;
   quantity: number;
   extraTopping?: boolean;
 }
 
-// POST /api/orders — public (customer). Prices are always read from the DB.
+// POST /api/orders — public (customer). Prices are always read server-side:
+// menu prices from the DB, deal prices from src/lib/deals.ts.
 // Body: { customerName, customerPhone, customerAddress?, type?, paymentMethod?,
-//         notes?, items: [{ menuItemId, size?, quantity, extraTopping? }] }
+//         notes?, items: [{ menuItemId, size?, quantity, extraTopping? }
+//                         | { dealId, quantity }] }
 // Rules: items total must be >= Rs. 550; delivery adds Rs. 50 fee; pickup adds 0.
 export async function POST(req: NextRequest) {
   const body = await req.json().catch(() => null);
@@ -69,13 +73,32 @@ export async function POST(req: NextRequest) {
     return err("items must be a non-empty array", 400);
   }
 
-  // Load menu items from DB (single source of truth for prices).
-  const ids = [...new Set(itemsInput.map((i) => i.menuItemId))];
+  // Load menu items from DB (single source of truth for menu prices).
+  // Deal lines need no DB lookup — their fixed price lives in deals.ts.
+  const ids = [...new Set(itemsInput.map((i) => i.menuItemId).filter((id): id is string => !!id))];
   const menuItems = await prisma.menuItem.findMany({ where: { id: { in: ids } } });
   const byId = new Map(menuItems.map((m) => [m.id, m]));
 
-  const pricedLines: { menuItemId: string; name: string; size: string; unitPrice: number; quantity: number; extraTopping: boolean; toppingPrice: number; lineTotal: number }[] = [];
+  const pricedLines: { menuItemId: string | null; name: string; size: string; unitPrice: number; quantity: number; extraTopping: boolean; toppingPrice: number; lineTotal: number }[] = [];
   for (const line of itemsInput) {
+    if (line.dealId) {
+      const deal = getDeal(line.dealId);
+      if (!deal) return err(`Deal not found: ${line.dealId}`, 400);
+      const qty = Math.floor(Number(line.quantity));
+      if (!Number.isFinite(qty) || qty < 1) return err(`Invalid quantity for ${deal.name}`, 400);
+      pricedLines.push({
+        menuItemId: null,
+        name: deal.name,
+        size: "Regular",
+        unitPrice: deal.price,
+        quantity: qty,
+        extraTopping: false,
+        toppingPrice: 0,
+        lineTotal: deal.price * qty,
+      });
+      continue;
+    }
+    if (!line.menuItemId) return err("Each item needs a menuItemId or a dealId", 400);
     const menu = byId.get(line.menuItemId);
     if (!menu) return err(`Menu item not found: ${line.menuItemId}`, 400);
     if (!menu.isAvailable) return err(`Item unavailable: ${menu.name}`, 400);
@@ -170,8 +193,10 @@ export async function POST(req: NextRequest) {
         },
         include: ORDER_INCLUDE,
       });
-      // Decrement stock for tracked items only (stock null = untracked).
+      // Decrement stock for tracked menu items only (stock null = untracked;
+      // deal lines have no menuItemId and never touch stock).
       for (const l of pricedLines) {
+        if (!l.menuItemId) continue;
         const menu = byId.get(l.menuItemId)!;
         if (menu.stock !== null) {
           await tx.menuItem.update({
